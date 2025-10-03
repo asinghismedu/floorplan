@@ -1,0 +1,9 @@
+
+streamlit
+numpy
+pillow
+plotly
+opencv-python-headless
+svgwrite
+streamlit-image-coordinates
+pytesseract
