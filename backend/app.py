@@ -5,6 +5,8 @@ import streamlit as st
 from PIL import Image, ImageDraw
 import plotly.graph_objects as go
 from streamlit_image_coordinates import streamlit_image_coordinates
+import time
+
 
 # Consolidated planner imports (single block)
 from planner import (
@@ -461,31 +463,138 @@ if show_debug:
         )
         st.plotly_chart(fig_skel, use_container_width=True)
 
-# ==================== Plotly visualization: on OCCUPANCY (dashed path) ====================
-fig = go.Figure()
-fig.add_trace(go.Image(z=vis))  # processed occupancy
-
-# Show manual hole markers (optional, small dots)
-if st.session_state.manual_hole_pts:
-    ys_m, xs_m = zip(*st.session_state.manual_hole_pts)
-    fig.add_trace(go.Scatter(x=list(xs_m), y=list(ys_m), mode="markers", name="Holes", marker=dict(size=6)))
-
-# start/goal + path
-if mode == "Shortest Path (A*)":
-    if start_yx:
-        fig.add_trace(go.Scatter(x=[start_yx[1]], y=[start_yx[0]], mode="markers", name="Start", marker=dict(size=10)))
-    if goal_yx:
-        fig.add_trace(go.Scatter(x=[goal_yx[1]], y=[goal_yx[0]], mode="markers", name="Goal", marker=dict(size=10)))
-
+## ==================== Plotly visualization: on OCCUPANCY (smooth client-side animation) ====================
+## ==================== Plotly visualization: on OCCUPANCY (smooth + controllable speed) ====================
 if ok and len(path) > 1:
-    ys, xs = zip(*path)  # DASHED ("truncated") line
-    fig.add_trace(go.Scatter(
-        x=list(xs), y=list(ys), mode="lines", name="Path", line=dict(width=3, dash="dash")
-    ))
+    ys, xs = map(np.array, zip(*path))  # path = [(y,x), ...]
 
-fig.update_yaxes(autorange="reversed", scaleanchor="x", scaleratio=1)
-fig.update_layout(title=msg, height=760, margin=dict(l=0, r=0, t=40, b=0), dragmode="pan")
-st.plotly_chart(fig, use_container_width=True)
+    # Animation controls
+    col1, col2 = st.columns(2)
+    with col1:
+        points_per_sec = st.slider("🎬 Animation speed (points/sec)", 1, 200, 20, 1)
+    with col2:
+        fps = st.slider("🕒 Frame rate (fps)", 5, 60, 30, 1)
+    smooth_interpolation = st.checkbox("✨ Smooth interpolation", value=True)
+
+    def create_smooth_path(xs, ys, interp=3):
+        if not smooth_interpolation or len(xs) < 3:
+            return xs, ys
+        sx, sy = [], []
+        for i in range(len(xs) - 1):
+            x1, y1 = xs[i], ys[i]
+            x2, y2 = xs[i+1], ys[i+1]
+            sx.append(x1); sy.append(y1)
+            for j in range(1, interp):
+                t = j / interp
+                t = t*t*(3 - 2*t)  # smoothstep
+                sx.append(x1 + t*(x2 - x1))
+                sy.append(y1 + t*(y2 - y1))
+        sx.append(xs[-1]); sy.append(ys[-1])
+        return np.array(sx), np.array(sy)
+
+    smooth_xs, smooth_ys = create_smooth_path(xs, ys, interp=3)
+
+    # Keep payload small
+    MAX_POINTS = 5000
+    decim = max(1, int(np.ceil(len(smooth_xs) / MAX_POINTS)))
+    smooth_xs = smooth_xs[::decim]
+    smooth_ys = smooth_ys[::decim]
+
+    # ----- FRAME LOGIC: fixed FPS; advance N points per frame -----
+    points_per_frame = max(1, int(np.floor(points_per_sec / float(fps))))
+    frame_ms = max(1, int(1000 / float(fps)))
+
+    frame_indices = list(range(2, len(smooth_xs) + 1, points_per_frame))
+
+    # Optional global cap to avoid huge payloads
+    MAX_FRAMES = 2000
+    if len(frame_indices) > MAX_FRAMES:
+        step_up = int(np.ceil(len(frame_indices) / MAX_FRAMES))
+        frame_indices = frame_indices[::step_up]
+
+    H, W = vis.shape
+    fig_live = go.Figure()
+
+    # Background image once
+    fig_live.add_layout_image(
+        dict(
+            source=Image.fromarray(vis),
+            xref="x", yref="y", x=0, y=H, sizex=W, sizey=H, layer="below"
+        )
+    )
+
+    # Start / Goal
+    if start_yx:
+        fig_live.add_trace(go.Scatter(
+            x=[start_yx[1]], y=[start_yx[0]], mode="markers", name="Start",
+            marker=dict(size=12, color='green')
+        ))
+    if goal_yx:
+        fig_live.add_trace(go.Scatter(
+            x=[goal_yx[1]], y=[goal_yx[0]], mode="markers", name="Goal",
+            marker=dict(size=12, color='red')
+        ))
+
+    # Path trace (updated by frames)
+    fig_live.add_trace(go.Scatter(
+        x=[smooth_xs[0]], y=[smooth_ys[0]], mode="lines", name="Path",
+        line=dict(width=4, color='blue', shape='spline' if smooth_interpolation else 'linear')
+    ))
+    path_trace_idx = len(fig_live.data) - 1
+
+    # Build frames (small, fixed advance per frame)
+    frames = []
+    for k in frame_indices:
+        frames.append(go.Frame(
+            data=[go.Scatter(x=smooth_xs[:k], y=smooth_ys[:k])],
+            traces=[path_trace_idx],
+            name=str(k)
+        ))
+    fig_live.frames = frames
+
+    fig_live.update_xaxes(range=[-0.5, W - 0.5])
+    fig_live.update_yaxes(range=[H - 0.5, -0.5], scaleanchor="x", scaleratio=1)
+
+    seq = [f.name for f in frames]
+    fig_live.update_layout(
+        title=msg,
+        height=760, margin=dict(l=0, r=0, t=40, b=0),
+        dragmode="pan",
+        updatemenus=[dict(
+            type="buttons", showactive=False,
+            buttons=[
+                dict(label="▶ Play", method="animate",
+                     args=[seq, {"frame": {"duration": frame_ms, "redraw": False},
+                                 "fromcurrent": True, "transition": {"duration": 0}}]),
+                dict(label="⏸ Pause", method="animate",
+                     args=[[None], {"frame": {"duration": 0, "redraw": False},
+                                    "mode": "immediate", "transition": {"duration": 0}}])
+            ]
+        )],
+        sliders=[dict(
+            steps=[dict(method="animate",
+                        args=[[f.name], {"mode": "immediate",
+                                         "frame": {"duration": 0, "redraw": False},
+                                         "transition": {"duration": 0}}],
+                        label=f.name) for f in frames],
+            x=0.05, y=-0.05, len=0.9
+        )] if frames else []
+    )
+
+    st.plotly_chart(fig_live, use_container_width=True)
+else:
+    # static fallback (unchanged)
+    fig = go.Figure()
+    fig.add_trace(go.Image(z=vis))
+    fig.update_xaxes(range=[-0.5, vis.shape[1]-0.5])
+    fig.update_yaxes(range=[vis.shape[0]-0.5, -0.5], scaleanchor="x", scaleratio=1)
+    fig.update_layout(title=msg, height=760, margin=dict(l=0, r=0, t=40, b=0), dragmode="pan")
+    st.plotly_chart(fig, use_container_width=True)
+
+
+
+
+
 
 # ==================== Plotly visualization: on ORIGINAL MAP (dashed path) ====================
 if ok and len(path) > 1:
@@ -547,16 +656,38 @@ if ok and len(path) > 1:
     st.download_button("Download path PNG (original map, dashed)", buf2.getvalue(), "path_overlay_original.png", "image/png")
 
     # SVG (path over current occupancy raster grid)
+    # ==================== SVG DOWNLOAD (vector walls if available + path + markers) ====================
+if ok and len(path) > 1:
     dwg = svgwrite.Drawing(size=(W, H), viewBox=f"0 0 {W} {H}")
-    for yy in range(H):
-        row = occ_inf[yy]
-        xs_block = np.where(row == 1)[0]
-        for xx in xs_block:
-            dwg.add(dwg.rect(insert=(int(xx), int(yy)), size=(1, 1), fill="black"))
-    points = [(int(x), int(y)) for y, x in path]
-    if len(points) >= 2:
-        pl = dwg.polyline(points=points, stroke="red", fill="none", stroke_width=1)
+    dwg.set_desc(title="Path exported from Floor Robot Planner")
+
+
+    # If vectorized walls (svg_text) are available from earlier, embed them;
+    # otherwise give a white background so the path is visible.
+# If vectorized walls (svg_text) are available, embed them; otherwise paint a white background
+from svgwrite.mixins import Raw
+
+
+if svg_text and str(svg_text).strip():
+    walls_group = svgwrite.container.Group()
+    walls_group.add(Raw(svg_text))  # embed the raw SVG markup
+    dwg.add(walls_group)
+else:
+    dwg.add(dwg.rect(insert=(0, 0), size=(W, H), fill="white"))
+
+
+    # Path polyline (red, dashed)
+    path_points = [(int(x), int(y)) for (y, x) in path]
+    if len(path_points) >= 2:
+        pl = dwg.polyline(points=path_points, stroke="red", fill="none", stroke_width=2)
         pl.update({'style': "stroke-dasharray:6,6"})
         dwg.add(pl)
-    svg_text = dwg.tostring()
-    st.download_button("Download path SVG", svg_text, "path.svg", "image/svg+xml")
+
+    # Start & Goal markers
+    if start_yx:
+        dwg.add(dwg.circle(center=(int(start_yx[1]), int(start_yx[0])), r=4, fill="green"))
+    if goal_yx:
+        dwg.add(dwg.circle(center=(int(goal_yx[1]), int(goal_yx[0])), r=4, fill="red"))
+
+    svg_out = dwg.tostring()
+    st.download_button("Download path SVG", svg_out, "path.svg", "image/svg+xml")
